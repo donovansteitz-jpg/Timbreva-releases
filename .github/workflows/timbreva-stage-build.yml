@@ -27,7 +27,7 @@ jobs:
             name: macOS Intel image
             script: dist:mac
             artifact: macos-x64
-          - os: xcode-27
+          - os: macos-15
             name: macOS Apple silicon image
             script: dist:mac
             artifact: macos-arm64
