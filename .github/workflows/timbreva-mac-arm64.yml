@@ -1,0 +1,173 @@
+name: Timbreva macOS arm64 staging build
+
+on:
+  workflow_dispatch:
+    inputs:
+      mac_runner:
+        description: Runner image label for the arm64 macOS build
+        required: true
+        type: string
+      base_run_id:
+        description: Run that holds the other five installers
+        required: false
+        type: string
+        default: "50982819520"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: macOS Apple silicon image
+    runs-on: ${{ inputs.mac_runner }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: donovansteitz-jpg/Timbreva
+          ref: v2.2.1
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.1
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+
+      - name: Cache the bundled tools
+        uses: actions/cache@v4
+        with:
+          path: apps/desktop/.cache
+          key: ${{ runner.os }}-${{ runner.arch }}-${{ inputs.mac_runner }}-runtime-v3-${{ hashFiles('apps/desktop/scripts/build-runtime.mjs') }}
+          save-always: true
+
+      - name: Build the installer
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: pnpm --filter @timbreva/desktop dist:mac
+
+      - name: Mount the macOS image and check its tools
+        timeout-minutes: 10
+        shell: bash
+        working-directory: apps/desktop
+        run: |
+          shopt -s nullglob
+          dmgs=(release/*.dmg)
+          if [ ${#dmgs[@]} -eq 0 ]; then
+            echo "No image in release." >&2
+            exit 1
+          fi
+          echo "Mount ${dmgs[0]}"
+          mount=$(mktemp -d /tmp/timbreva-dmg.XXXXXX)
+          hdiutil attach "${dmgs[0]}" -nobrowse -readonly -mountpoint "$mount"
+          cleanup() {
+            hdiutil detach "$mount" -quiet 2>/dev/null || {
+              sleep 2
+              hdiutil detach "$mount" -force -quiet 2>/dev/null || true
+            }
+          }
+          trap cleanup EXIT
+          apps=("$mount"/*.app)
+          if [ ${#apps[@]} -eq 0 ]; then
+            echo "No app in the image." >&2
+            exit 1
+          fi
+          runtime="${apps[0]}/Contents/Resources/runtime"
+          echo "Runtime: $runtime"
+          node scripts/verify-runtime.mjs "$runtime"
+
+      - name: Keep the installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: timbreva-macos-arm64
+          path: apps/desktop/release/*.dmg
+          if-no-files-found: error
+          compression-level: 0
+
+  release:
+    name: Publish the six installers
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Download the other five installers
+        uses: actions/download-artifact@v4
+        with:
+          pattern: timbreva-*
+          path: installers
+          run-id: ${{ inputs.base_run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Download the macOS arm64 installer
+        uses: actions/download-artifact@v4
+        with:
+          name: timbreva-macos-arm64
+          path: installers/timbreva-macos-arm64
+
+      - name: Publish the release to the download repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: v2.2.1
+          PUBLIC_RELEASES_REPO: donovansteitz-jpg/Timbreva-releases
+        run: |
+          shopt -s nullglob
+          tag="${RELEASE_TAG}"
+          version="${tag#v}"
+          expected=(
+            "Timbreva-${version}-win-x64.exe"
+            "Timbreva-${version}-win-arm64.exe"
+            "Timbreva-${version}-mac-x64.dmg"
+            "Timbreva-${version}-mac-arm64.dmg"
+            "Timbreva-${version}-linux-x86_64.AppImage"
+            "Timbreva-${version}-linux-arm64.AppImage"
+          )
+          dirs=(
+            installers/timbreva-windows-x64
+            installers/timbreva-windows-arm64
+            installers/timbreva-macos-x64
+            installers/timbreva-macos-arm64
+            installers/timbreva-linux-x64
+            installers/timbreva-linux-arm64
+          )
+          files=()
+          for i in "${!expected[@]}"; do
+            path="${dirs[$i]}/${expected[$i]}"
+            if [ ! -f "$path" ]; then
+              echo "Missing ${expected[$i]} in ${dirs[$i]}." >&2
+              find installers -maxdepth 3 -type f -print >&2 || true
+              exit 1
+            fi
+            files+=("$path")
+          done
+          ls -l "${files[@]}"
+          notes="Timbreva ${tag} installers for Windows (x64, arm64), macOS (Intel, Apple silicon) and Linux (x64, arm64). New name: Timbreva. The installers now use Timbreva-${version}-* names. The desktop app copies old settings and data folders on the first start, and old cloud backups still load. Remove the old Auralis app after the first Timbreva start. Browser offline audio is not copied; see the README section Where things go for Docker and systemd installs. The installers are unsigned. On Windows choose More info then Run anyway. On macOS Control-click the app and choose Open."
+          publish() {
+            if gh release view "$tag" -R "$PUBLIC_RELEASES_REPO" >/dev/null 2>&1; then
+              gh release upload "$tag" "${files[@]}" -R "$PUBLIC_RELEASES_REPO" --clobber
+            else
+              gh release create "$tag" "${files[@]}" -R "$PUBLIC_RELEASES_REPO" \
+                --title "Timbreva $tag" --latest --notes "$notes"
+            fi
+          }
+          for attempt in 1 2 3; do
+            if publish; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "The release could not be published after 3 tries." >&2
+              exit 1
+            fi
+            delay=$((attempt * 10))
+            echo "The release could not be published. Try $((attempt + 1)) of 3 in ${delay} s."
+            sleep "${delay}"
+          done
+          exit 0
