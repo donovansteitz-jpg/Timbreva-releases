@@ -2,6 +2,12 @@ name: Timbreva installer staging build
 
 on:
   workflow_dispatch:
+    inputs:
+      mac_runner:
+        description: Runner image label for the arm64 macOS build
+        required: false
+        type: string
+        default: macos-26
 
 permissions:
   contents: read
@@ -27,7 +33,7 @@ jobs:
             name: macOS Intel image
             script: dist:mac
             artifact: macos-x64
-          - os: macos-26
+          - os: ${{ inputs.mac_runner || 'macos-26' }}
             name: macOS Apple silicon image
             script: dist:mac
             artifact: macos-arm64
